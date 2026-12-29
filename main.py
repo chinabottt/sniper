@@ -13,11 +13,11 @@ from telethon.errors import (
 )
 
 # ================= تنظیمات اصلی (خوانده‌شده از متغیرهای Railway) =================
-API_ID = int(os.environ.get("API_ID", 0))
-API_HASH = os.environ.get("API_HASH", "")
-BOT_TOKEN = os.environ.get("BOT_TOKEN", "")
-ADMIN_ID = int(os.environ.get("ADMIN_ID", 0))
-TARGET_BOT = os.environ.get("TARGET_BOT", "PulseSMSBot")
+API_ID = int(os.environ.get("API_ID", 8477522))
+API_HASH = os.environ.get("API_HASH", "366c19cf69e02cad530261ad81212a85")
+BOT_TOKEN = os.environ.get("BOT_TOKEN", "9076213879:AAFF8xiWW4HlmJkhv_FstcI_HpR1wIUTAFE")
+ADMIN_ID = int(os.environ.get("ADMIN_ID", 8816703339))
+TARGET_BOT = os.environ.get("TARGET_BOT", "PulseSMSReBoT")
 
 # پشتیبانی خودکار از Railway Volume برای جلوگیری از پاک شدن سشن‌ها پس از ری‌استارت
 DATA_DIR = "/app/data" if os.path.exists("/app/data") else "."
