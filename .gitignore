@@ -1,0 +1,6 @@
+__pycache__/
+*.pyc
+*.session
+*.session-journal
+sniper_pro_data.json
+.env
