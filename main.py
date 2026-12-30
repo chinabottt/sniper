@@ -27,7 +27,7 @@ from telethon.errors import (
 API_ID = int(os.environ.get("API_ID", 8477522))
 API_HASH = os.environ.get("API_HASH", "366c19cf69e02cad530261ad81212a85")
 BOT_TOKEN = os.environ.get("BOT_TOKEN", "9076213879:AAFF8xiWW4HlmJkhv_FstcI_HpR1wIUTAFE")
-ADMIN_ID = int(os.environ.get("ADMIN_ID", 8816703339 ))
+ADMIN_ID = int(os.environ.get("ADMIN_ID", 8816703339))
 TARGET_BOT_USERNAME = os.environ.get("TARGET_BOT", "PulseSMSReBoT").lstrip("@")
 
 DATA_DIR = "/app/data" if os.path.exists("/app/data") else "."
@@ -111,7 +111,8 @@ user_states = {}       # {uid: {"step": ...}}
 login_clients = {}     # {uid: TelegramClient}
 sent_cache = {}        # {uid: set()}
 pending_otps = {}      # {uid: {msg_id: timestamp}}
-reserve_cards = {}     # {uid: [msg_obj, ...]} برای آپدیت کارت «منتظر شماره...»
+reserve_clicks = {}    # {uid: [(event_t0, country_label, click_ms), ...]}
+number_sessions = {}   # {(uid, pulse_msg_id): dict} برای ذخیره پیام پین‌شده و تایمر
 
 
 # ---------------- مدیریت دیتابیس ----------------
@@ -233,18 +234,13 @@ def countries_keyboard(u: dict):
     return rows
 
 
-# ---------------- توابع کمکی تشخیص کشور، سرعت و کارت رزرو ----------------
+# ---------------- توابع کمکی کارت‌ها و استخراج اطلاعات ----------------
 def detect_country_label(text: str) -> str:
     text_lower = text.lower()
     for fa_flag, en_name in COUNTRIES_LIST:
         fa_name = fa_flag.split(" ", 1)[1]
         if en_name.lower() in text_lower or fa_name in text_lower:
             return EN_TO_FLAG_LABEL[en_name]
-    # اگر در لیست نبود، اولین خط دارای ایموجی پرچم یا نام کشور را برمی‌گرداند
-    for line in text.splitlines():
-        clean = line.strip()
-        if clean and not any(k in clean.lower() for k in ("available", "price", "buy", "موجود", "قیمت", "خرید", "provider")):
-            return clean[:25]
     return "نامشخص"
 
 
@@ -263,13 +259,48 @@ def build_reserve_card_buttons(country_label: str, click_ms: int, reply_ms: int,
     ]
 
 
-def extract_number_and_otp(event):
+def build_number_received_buttons(country_label: str, phone: str, remaining_sec: int, otp_group_url: str, click_ms: int, arrived_sec: float):
+    mins, secs = divmod(max(0, remaining_sec), 60)
+    rows = [
+        [Button.inline(f"🌍 {country_label}", b"noop")],
+        [Button.inline(f"📱 {phone}", b"noop")],
+        [Button.inline(f"⏳ زمان مانده برای کد: {mins:02d}:{secs:02d}", b"noop")],
+    ]
+    if otp_group_url:
+        rows.append([Button.url("👥 گروه گزارش‌ها", otp_group_url)])
+    rows.append([Button.inline(f"⚡️ سرعت زدن دکمه: {click_ms} میلی‌ثانیه", b"noop")])
+    rows.append([Button.inline(f"⏱ شماره {arrived_sec:.2f} ثانیه بعد از دیدن پیام رسید", b"noop")])
+    return rows
+
+
+def build_otp_pinned_buttons(country_label: str, phone: str, otp: str, acc_name: str, otp_group_url: str, click_ms: int):
+    rows = [
+        [Button.inline(f"🌍 {country_label}", b"noop")],
+        [Button.inline(f"📱 {phone}", b"noop")],
+        [Button.inline(f"🔑 {otp}", b"noop")],
+    ]
+    if acc_name:
+        rows.append([Button.inline(f"👤 {acc_name}", b"noop")])
+    if otp_group_url:
+        rows.append([Button.url("👥 گروه گزارش‌ها", otp_group_url)])
+    rows.append([Button.inline(f"⚡️ سرعت زدن دکمه: {click_ms} میلی‌ثانیه", b"noop")])
+    rows.append([Button.inline("✅ کد دریافت شد", b"noop")])
+    return rows
+
+
+def extract_details_from_pulse(event):
+    """استخراج شماره، کد OTP، نام اکانت (در صورت وجود) و لینک گروه گزارش‌ها"""
     raw_text = (event.raw_text or "").translate(PERSIAN_DIGITS)
     btn_texts = []
+    otp_group_url = None
+
     if event.buttons:
         for row in event.buttons:
             for btn in row:
                 t = (getattr(btn, "text", "") or "").translate(PERSIAN_DIGITS).strip()
+                url = getattr(btn, "url", None)
+                if url and any(k in t.lower() for k in ("otp", "group", "گزارش", "گروه")):
+                    otp_group_url = url
                 if t:
                     btn_texts.append(t)
 
@@ -290,7 +321,24 @@ def extract_number_and_otp(event):
                 otp = m
                 break
 
-    return phone, otp
+    # استخراج نام اکانت اگر در دکمه‌ها یا متن باشد (مثل Laura Taylor)
+    acc_name = None
+    ignore_words = ("otp", "group", "buy", "number", "reserved", "waiting", "received", "گروه", "گزارش", "شماره", "کد")
+    for bt in btn_texts:
+        b_low = bt.lower()
+        if phone and phone in bt:
+            continue
+        if otp and otp == bt.strip():
+            continue
+        if any(w in b_low for w in ignore_words):
+            continue
+        if detect_country_label(bt) != "نامشخص":
+            continue
+        if re.fullmatch(r"[A-Za-z][A-Za-z\s]{2,30}", bt.strip()):
+            acc_name = bt.strip()
+            break
+
+    return phone, otp, acc_name, otp_group_url
 
 
 def extract_price(text: str):
@@ -326,6 +374,39 @@ def cleanup_expired_pending(uid: int):
     return len(p)
 
 
+async def countdown_updater(uid: int, pulse_msg_id: int, duration_sec: int = 600):
+    """آپدیت تایمر شمارش معکوس روی پیام پین‌شده هر ۱۵ ثانیه (برای جلوگیری از FloodWait)"""
+    key = (uid, pulse_msg_id)
+    start_ts = time.perf_counter()
+
+    while True:
+        await asyncio.sleep(15)
+        sess = number_sessions.get(key)
+        if not sess or sess.get("got_otp"):
+            break
+
+        remaining = duration_sec - int(time.perf_counter() - start_ts)
+        if remaining <= 0:
+            try:
+                await sess["pinned_msg"].edit(
+                    buttons=build_number_received_buttons(
+                        sess["country"], sess["phone"], 0, sess["otp_url"], sess["click_ms"], sess["arrived_sec"]
+                    )
+                )
+            except Exception:
+                pass
+            break
+
+        try:
+            await sess["pinned_msg"].edit(
+                buttons=build_number_received_buttons(
+                    sess["country"], sess["phone"], remaining, sess["otp_url"], sess["click_ms"], sess["arrived_sec"]
+                )
+            )
+        except Exception:
+            break
+
+
 # ---------------- موتور اسنایپر فوق‌سریع ----------------
 async def vip_click_loop(uid: int, client, peer, msg_id: int, btn_data: bytes, country_label: str, event_t0: float):
     u = get_user(uid)
@@ -346,7 +427,6 @@ async def vip_click_loop(uid: int, client, peer, msg_id: int, btn_data: bytes, c
         if u["max_uncoded"] > 0 and cleanup_expired_pending(uid) >= u["max_uncoded"]:
             break
 
-        # محاسبه سرعت زدن دکمه از لحظه دریافت پیام تا شلیک درخواست
         click_ms = max(1, int((time.perf_counter() - event_t0) * 1000)) if i == 0 else 1
         req_t0 = time.perf_counter()
 
@@ -359,23 +439,19 @@ async def vip_click_loop(uid: int, client, peer, msg_id: int, btn_data: bytes, c
         except Exception:
             break
 
-        # ارسال کارت شیشه‌ای «🛒 رزرو زده شد» روی اولین کلیک (دقیقاً مشابه عکس)
         if not card_sent:
             card_sent = True
+            reserve_clicks.setdefault(uid, []).append((event_t0, country_label, click_ms))
+            if len(reserve_clicks[uid]) > 10:
+                reserve_clicks[uid].pop(0)
             try:
-                sent_msg = await bot.send_message(
+                await bot.send_message(
                     uid,
                     "🛒 رزرو زده شد",
                     buttons=build_reserve_card_buttons(
                         country_label, click_ms, reply_ms, "⏳ منتظر شماره..."
                     ),
                 )
-                reserve_cards.setdefault(uid, []).append(
-                    (sent_msg, country_label, click_ms, reply_ms)
-                )
-                # نگه داشتن حداکثر ۵ کارت آخر در حافظه
-                if len(reserve_cards[uid]) > 5:
-                    reserve_cards[uid].pop(0)
             except Exception:
                 pass
 
@@ -421,11 +497,13 @@ async def handle_pulse_event(uid: int, client, target_peer, event, is_edit: bool
                             )
                             return
 
-    # 2) رزرو شماره و دریافت کد OTP
+    # 2) دریافت شماره و کد OTP + پین کردن خودکار
     if any(k in text_lower for k in RESERVED_OTP_KEYWORDS):
-        phone, otp = extract_number_and_otp(event)
+        phone, otp, acc_name, otp_group_url = extract_details_from_pulse(event)
         cache = sent_cache.setdefault(uid, set())
+        sess_key = (uid, event.id)
 
+        # الف) شماره جدید دریافت شد -> ارسال کارت + پین کردن خودکار
         if phone and (event.id, "phone", phone) not in cache:
             cache.add((event.id, "phone", phone))
             u["stats_total_res"] += 1
@@ -433,35 +511,94 @@ async def handle_pulse_event(uid: int, client, target_peer, event, is_edit: bool
             pending_otps.setdefault(uid, {})[event.id] = time.time()
             save_data()
 
-            # آپدیت آخرین کارت «⏳ منتظر شماره...» در صورت وجود
-            cards = reserve_cards.get(uid)
-            if cards:
-                card_msg, c_lbl, c_ms, r_ms = cards.pop(0)
-                try:
-                    await card_msg.edit(
-                        f"🛒 رزرو زده شد\n📱 شماره: `{phone}`",
-                        buttons=build_reserve_card_buttons(
-                            c_lbl, c_ms, r_ms, f"📱 {phone} | ⏳ منتظر کد..."
-                        ),
-                    )
-                except Exception:
-                    await bot.send_message(uid, f"✅ **شماره رزرو شد!**\n📱 شماره: `{phone}`\n⏳ منتظر کد تایید...")
+            # پیدا کردن زمان دیدن پیام و سرعت کلیک
+            clicks = reserve_clicks.get(uid)
+            if clicks:
+                seen_t0, c_lbl, c_ms = clicks.pop(0)
+                arrived_sec = max(0.01, time.perf_counter() - seen_t0)
             else:
-                await bot.send_message(uid, f"✅ **شماره رزرو شد!**\n📱 شماره: `{phone}`\n⏳ منتظر کد تایید...")
+                c_lbl = detect_country_label(text)
+                c_ms = u.get("avg_speed_ms", 1) or 1
+                arrived_sec = 0.50
 
+            if c_lbl == "نامشخص":
+                c_lbl = detect_country_label(text)
+
+            pinned_msg = await bot.send_message(
+                uid,
+                f"✅ شماره دریافت شد\n`{phone}`",
+                buttons=build_number_received_buttons(
+                    c_lbl, phone, 600, otp_group_url, c_ms, arrived_sec
+                ),
+            )
+
+            # پین کردن خودکار پیام شماره در چت
+            try:
+                await pinned_msg.pin(notify=False)
+            except Exception:
+                pass
+
+            number_sessions[sess_key] = {
+                "pinned_msg": pinned_msg,
+                "country": c_lbl,
+                "phone": phone,
+                "otp_url": otp_group_url,
+                "click_ms": c_ms,
+                "arrived_sec": arrived_sec,
+                "reserved_t0": time.perf_counter(),
+                "got_otp": False,
+            }
+
+            asyncio.create_task(countdown_updater(uid, event.id, duration_sec=600))
+
+        # ب) کد OTP رسید -> آپدیت پیام پین‌شده + ارسال پیام ریپلای
         if otp and (event.id, "otp", otp) not in cache:
             cache.add((event.id, "otp", otp))
             u["stats_total_otp"] += 1
             pending_otps.setdefault(uid, {}).pop(event.id, None)
             save_data()
 
-            phone_line = f"📱 شماره: `{phone}`\n" if phone else ""
-            await bot.send_message(
-                uid,
-                f"🔑 **کد تایید (OTP) دریافت شد!**\n"
-                f"{phone_line}"
-                f"💬 کد: `{otp}`",
-            )
+            sess = number_sessions.get(sess_key)
+            name_line = f"\n{acc_name}" if acc_name else ""
+
+            if sess:
+                sess["got_otp"] = True
+                elapsed_after_res = time.perf_counter() - sess["reserved_t0"]
+
+                # 1. ویرایش همان پیام پین‌شده (مشابه عکس دوم)
+                try:
+                    await sess["pinned_msg"].edit(
+                        f"🔑 کد ورود دریافت شد\n`{otp}`{name_line}",
+                        buttons=build_otp_pinned_buttons(
+                            sess["country"],
+                            phone or sess["phone"],
+                            otp,
+                            acc_name,
+                            otp_group_url or sess["otp_url"],
+                            sess["click_ms"],
+                        ),
+                    )
+                except Exception:
+                    pass
+
+                # 2. ارسال پیام ریپلای روی پیام پین‌شده (مشابه عکس سوم)
+                reply_btns = [[Button.inline(f"🔑 {otp}", b"noop")]]
+                if acc_name:
+                    reply_btns.append([Button.inline(f"👤 {acc_name}", b"noop")])
+                reply_btns.append([Button.inline(f"⏱ {elapsed_after_res:.2f} ثانیه بعد از رزرو", b"noop")])
+
+                await bot.send_message(
+                    uid,
+                    f"✅ کد ورود دریافت شد\n`{otp}`{name_line}",
+                    reply_to=sess["pinned_msg"].id,
+                    buttons=reply_btns,
+                )
+            else:
+                phone_line = f"📱 شماره: `{phone}`\n" if phone else ""
+                await bot.send_message(
+                    uid,
+                    f"🔑 کد ورود دریافت شد\n{phone_line}`{otp}`{name_line}",
+                )
 
 
 async def start_user_client(uid: int):
@@ -511,7 +648,7 @@ async def start_cmd(event):
     await event.reply(
         f"سلام 👋\n"
         f"این ربات روی اکانت تلگرامت، ربات @{TARGET_BOT_USERNAME} رو زیر نظر می‌گیره، "
-        f"به محض اومدن دکمه «Buy Now» یا «خرید اکنون»، روش می‌زنه و شماره و کد رو همین‌جا برات می‌فرسته.",
+        f"به محض اومدن دکمه «Buy Now» یا «خرید اکنون»، روش می‌زنه و شماره و کد رو همین‌جا برات می‌فرسته و پین می‌کنه.",
         buttons=main_reply_keyboard(uid),
     )
 
@@ -569,7 +706,7 @@ async def message_router(event):
             "ℹ️ **راهنمای سریع:**\n"
             "1️⃣ از «➕ افزودن اکانت» اکانتت رو متصل کن.\n"
             "2️⃣ از «📁 اکانت‌های من» وارد تنظیمات شو، کشور، سقف قیمت و حالت VIP رو تنظیم کن.\n"
-            "3️⃣ اکانت رو روشن (🟢) کن تا به محض اومدن اعلان (فارسی یا انگلیسی)، خودکار خرید بزنه و شماره و کد رو بفرسته."
+            "3️⃣ اکانت رو روشن (🟢) کن تا به محض اومدن اعلان، خودکار خرید بزنه و شماره و کد رو بفرسته و پین کنه."
         )
         return
 
@@ -916,7 +1053,7 @@ async def inline_handler(event):
 # ---------------- اجرای اصلی ----------------
 async def main():
     await bot.start(bot_token=BOT_TOKEN)
-    print("⚡️ SIM Hunter X Bilingual Ultra-Fast Started!")
+    print("⚡️ SIM Hunter X Pro (Auto-Pin + Countdown) Started!")
 
     for suid, info in db["users"].items():
         if info.get("is_on") and info.get("session") and has_active_sub(int(suid)):
