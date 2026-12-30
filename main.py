@@ -5,7 +5,6 @@ import re
 import time
 from datetime import datetime, timedelta
 
-# فعال‌سازی موتور فوق‌سریع uvloop روی سرور لینوکس Railway
 try:
     import uvloop
     uvloop.install()
@@ -28,7 +27,7 @@ from telethon.errors import (
 API_ID = int(os.environ.get("API_ID", 8477522))
 API_HASH = os.environ.get("API_HASH", "366c19cf69e02cad530261ad81212a85")
 BOT_TOKEN = os.environ.get("BOT_TOKEN", "9076213879:AAFF8xiWW4HlmJkhv_FstcI_HpR1wIUTAFE")
-ADMIN_ID = int(os.environ.get("ADMIN_ID", 8816703339))
+ADMIN_ID = int(os.environ.get("ADMIN_ID", 8816703339 ))
 TARGET_BOT_USERNAME = os.environ.get("TARGET_BOT", "PulseSMSReBoT").lstrip("@")
 
 DATA_DIR = "/app/data" if os.path.exists("/app/data") else "."
@@ -38,6 +37,7 @@ BOT_SESSION = os.path.join(DATA_DIR, "sim_hunter_bot")
 
 COUNTRIES_LIST = [
     ("🇹🇭 تایلند", "Thailand"),
+    ("🇲🇽 مکزیک", "Mexico"),
     ("🇩🇿 الجزایر", "Algeria"),
     ("🇦🇷 آرژانتین", "Argentina"),
     ("🇮🇩 اندونزی", "Indonesia"),
@@ -73,8 +73,8 @@ COUNTRIES_LIST = [
 
 FA_TO_EN = {fa.split(" ", 1)[1]: en for fa, en in COUNTRIES_LIST}
 EN_TO_FA = {en: fa.split(" ", 1)[1] for fa, en in COUNTRIES_LIST}
+EN_TO_FLAG_LABEL = {en: f"{fa.split(' ', 1)[1]} {fa.split(' ', 1)[0]}" for fa, en in COUNTRIES_LIST}
 
-# کلمات کلیدی دو زبانه (انگلیسی + فارسی)
 AVAILABLE_KEYWORDS = (
     "now available",
     "country available",
@@ -106,11 +106,12 @@ PERSIAN_DIGITS = str.maketrans("۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩", "0123
 
 bot = TelegramClient(BOT_SESSION, API_ID, API_HASH)
 
-active_clients = {}   # {uid: TelegramClient}
-user_states = {}      # {uid: {"step": ...}}
-login_clients = {}    # {uid: TelegramClient}
-sent_cache = {}       # {uid: set()}
-pending_otps = {}     # {uid: {msg_id: timestamp}}
+active_clients = {}    # {uid: TelegramClient}
+user_states = {}       # {uid: {"step": ...}}
+login_clients = {}     # {uid: TelegramClient}
+sent_cache = {}        # {uid: set()}
+pending_otps = {}      # {uid: {msg_id: timestamp}}
+reserve_cards = {}     # {uid: [msg_obj, ...]} برای آپدیت کارت «منتظر شماره...»
 
 
 # ---------------- مدیریت دیتابیس ----------------
@@ -232,7 +233,36 @@ def countries_keyboard(u: dict):
     return rows
 
 
-# ---------------- موتور اسنایپر فوق‌سریع (دوزبانه: فارسی + انگلیسی) ----------------
+# ---------------- توابع کمکی تشخیص کشور، سرعت و کارت رزرو ----------------
+def detect_country_label(text: str) -> str:
+    text_lower = text.lower()
+    for fa_flag, en_name in COUNTRIES_LIST:
+        fa_name = fa_flag.split(" ", 1)[1]
+        if en_name.lower() in text_lower or fa_name in text_lower:
+            return EN_TO_FLAG_LABEL[en_name]
+    # اگر در لیست نبود، اولین خط دارای ایموجی پرچم یا نام کشور را برمی‌گرداند
+    for line in text.splitlines():
+        clean = line.strip()
+        if clean and not any(k in clean.lower() for k in ("available", "price", "buy", "موجود", "قیمت", "خرید", "provider")):
+            return clean[:25]
+    return "نامشخص"
+
+
+def format_duration_fa(ms: int) -> str:
+    if ms < 1000:
+        return f"{ms} میلی‌ثانیه"
+    return f"{ms / 1000:.2f} ثانیه"
+
+
+def build_reserve_card_buttons(country_label: str, click_ms: int, reply_ms: int, status_text: str):
+    return [
+        [Button.inline(f"🌍 {country_label}", b"noop")],
+        [Button.inline(f"⚡️ سرعت زدن دکمه: {click_ms} میلی‌ثانیه", b"noop")],
+        [Button.inline(f"🤖 جواب ربات: {format_duration_fa(reply_ms)}", b"noop")],
+        [Button.inline(status_text, b"noop")],
+    ]
+
+
 def extract_number_and_otp(event):
     raw_text = (event.raw_text or "").translate(PERSIAN_DIGITS)
     btn_texts = []
@@ -276,7 +306,6 @@ def extract_price(text: str):
 
 
 def matches_selected_countries(selected_countries: list, text_lower: str) -> bool:
-    """تطبیق کشور هم با نام انگلیسی (Thailand) و هم با نام فارسی (تایلند)"""
     if not selected_countries:
         return True
     for c in selected_countries:
@@ -297,7 +326,8 @@ def cleanup_expired_pending(uid: int):
     return len(p)
 
 
-async def vip_click_loop(uid: int, client, peer, msg_id: int, btn_data: bytes):
+# ---------------- موتور اسنایپر فوق‌سریع ----------------
+async def vip_click_loop(uid: int, client, peer, msg_id: int, btn_data: bytes, country_label: str, event_t0: float):
     u = get_user(uid)
     total_clicks = u["repeat_count"] if u["vip_repeat"] else 1
     delay = max(0.15, float(u["repeat_delay"]))
@@ -308,26 +338,53 @@ async def vip_click_loop(uid: int, client, peer, msg_id: int, btn_data: bytes):
         data=btn_data,
     )
 
+    card_sent = False
+
     for i in range(total_clicks):
         if not u["is_on"]:
             break
         if u["max_uncoded"] > 0 and cleanup_expired_pending(uid) >= u["max_uncoded"]:
             break
 
-        t0 = time.perf_counter()
+        # محاسبه سرعت زدن دکمه از لحظه دریافت پیام تا شلیک درخواست
+        click_ms = max(1, int((time.perf_counter() - event_t0) * 1000)) if i == 0 else 1
+        req_t0 = time.perf_counter()
+
         try:
             await client(req)
-            u["avg_speed_ms"] = int((time.perf_counter() - t0) * 1000)
+            reply_ms = int((time.perf_counter() - req_t0) * 1000)
+            u["avg_speed_ms"] = click_ms
         except BotResponseTimeoutError:
-            pass
+            reply_ms = int((time.perf_counter() - req_t0) * 1000)
         except Exception:
             break
+
+        # ارسال کارت شیشه‌ای «🛒 رزرو زده شد» روی اولین کلیک (دقیقاً مشابه عکس)
+        if not card_sent:
+            card_sent = True
+            try:
+                sent_msg = await bot.send_message(
+                    uid,
+                    "🛒 رزرو زده شد",
+                    buttons=build_reserve_card_buttons(
+                        country_label, click_ms, reply_ms, "⏳ منتظر شماره..."
+                    ),
+                )
+                reserve_cards.setdefault(uid, []).append(
+                    (sent_msg, country_label, click_ms, reply_ms)
+                )
+                # نگه داشتن حداکثر ۵ کارت آخر در حافظه
+                if len(reserve_cards[uid]) > 5:
+                    reserve_cards[uid].pop(0)
+            except Exception:
+                pass
 
         if i < total_clicks - 1:
             await asyncio.sleep(delay)
 
 
 async def handle_pulse_event(uid: int, client, target_peer, event, is_edit: bool = False):
+    event_t0 = time.perf_counter()
     u = get_user(uid)
     if not u["is_on"] or not has_active_sub(uid):
         return
@@ -335,7 +392,7 @@ async def handle_pulse_event(uid: int, client, target_peer, event, is_edit: bool
     text = event.raw_text or ""
     text_lower = text.lower()
 
-    # 1) شکار فوق‌سریع اعلان موجودی (پشتیبانی از انگلیسی و فارسی)
+    # 1) شکار فوق‌سریع اعلان موجودی
     if not is_edit and any(k in text_lower for k in AVAILABLE_KEYWORDS):
         if u["max_uncoded"] > 0 and cleanup_expired_pending(uid) >= u["max_uncoded"]:
             return
@@ -348,7 +405,6 @@ async def handle_pulse_event(uid: int, client, target_peer, event, is_edit: bool
             if price is not None and price > u["max_price"]:
                 return
 
-        # پیدا کردن دکمه Buy Now یا خرید اکنون
         markup = getattr(event.message, "reply_markup", None)
         if markup and hasattr(markup, "rows"):
             for row in markup.rows:
@@ -357,12 +413,15 @@ async def handle_pulse_event(uid: int, client, target_peer, event, is_edit: bool
                     if any(k in btxt for k in BUY_BTN_KEYWORDS):
                         btn_data = getattr(btn, "data", None)
                         if btn_data:
+                            country_label = detect_country_label(text)
                             asyncio.create_task(
-                                vip_click_loop(uid, client, target_peer, event.id, btn_data)
+                                vip_click_loop(
+                                    uid, client, target_peer, event.id, btn_data, country_label, event_t0
+                                )
                             )
                             return
 
-    # 2) رزرو شماره و دریافت کد OTP (پشتیبانی از انگلیسی و فارسی)
+    # 2) رزرو شماره و دریافت کد OTP
     if any(k in text_lower for k in RESERVED_OTP_KEYWORDS):
         phone, otp = extract_number_and_otp(event)
         cache = sent_cache.setdefault(uid, set())
@@ -374,12 +433,21 @@ async def handle_pulse_event(uid: int, client, target_peer, event, is_edit: bool
             pending_otps.setdefault(uid, {})[event.id] = time.time()
             save_data()
 
-            await bot.send_message(
-                uid,
-                f"✅ **شماره رزرو شد!**\n"
-                f"📱 شماره: `{phone}`\n"
-                f"⏳ در انتظار کد تایید (OTP)...",
-            )
+            # آپدیت آخرین کارت «⏳ منتظر شماره...» در صورت وجود
+            cards = reserve_cards.get(uid)
+            if cards:
+                card_msg, c_lbl, c_ms, r_ms = cards.pop(0)
+                try:
+                    await card_msg.edit(
+                        f"🛒 رزرو زده شد\n📱 شماره: `{phone}`",
+                        buttons=build_reserve_card_buttons(
+                            c_lbl, c_ms, r_ms, f"📱 {phone} | ⏳ منتظر کد..."
+                        ),
+                    )
+                except Exception:
+                    await bot.send_message(uid, f"✅ **شماره رزرو شد!**\n📱 شماره: `{phone}`\n⏳ منتظر کد تایید...")
+            else:
+                await bot.send_message(uid, f"✅ **شماره رزرو شد!**\n📱 شماره: `{phone}`\n⏳ منتظر کد تایید...")
 
         if otp and (event.id, "otp", otp) not in cache:
             cache.add((event.id, "otp", otp))
