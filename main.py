@@ -74,6 +74,36 @@ COUNTRIES_LIST = [
 FA_TO_EN = {fa.split(" ", 1)[1]: en for fa, en in COUNTRIES_LIST}
 EN_TO_FA = {en: fa.split(" ", 1)[1] for fa, en in COUNTRIES_LIST}
 
+# کلمات کلیدی دو زبانه (انگلیسی + فارسی)
+AVAILABLE_KEYWORDS = (
+    "now available",
+    "country available",
+    "available for purchase",
+    "موجود شد",
+    "هم‌اکنون موجود",
+    "هم اکنون موجود",
+    "آماده خرید",
+    "قابل خرید",
+    "کشور موجود",
+    "خرید اکنون",
+)
+
+BUY_BTN_KEYWORDS = ("buy", "خرید")
+
+RESERVED_OTP_KEYWORDS = (
+    "number reserved",
+    "otp received",
+    "waiting for otp",
+    "شماره رزرو",
+    "رزرو شد",
+    "کد دریافت",
+    "دریافت کد",
+    "در انتظار کد",
+    "کد تایید",
+)
+
+PERSIAN_DIGITS = str.maketrans("۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩", "01234567890123456789")
+
 bot = TelegramClient(BOT_SESSION, API_ID, API_HASH)
 
 active_clients = {}   # {uid: TelegramClient}
@@ -108,12 +138,12 @@ def get_user(uid: int):
             "session": None,
             "phone": None,
             "is_on": False,
-            "max_price": 1.0,          # سقف قیمت (0 = نامحدود)
-            "countries": [],           # خالی = همه کشورها
-            "vip_repeat": True,        # حالت VIP (تکرار کلیک)
-            "repeat_delay": 1.0,       # فاصله تکرار (ثانیه)
-            "repeat_count": 10,        # تعداد کلیک روی هر پیام
-            "max_uncoded": 0,          # سقف شماره بدون کد (0 = نامحدود)
+            "max_price": 1.0,
+            "countries": [],
+            "vip_repeat": True,
+            "repeat_delay": 1.0,
+            "repeat_count": 10,
+            "max_uncoded": 0,
             "stats_total_res": 0,
             "stats_total_otp": 0,
             "last_reserve": "—",
@@ -202,14 +232,14 @@ def countries_keyboard(u: dict):
     return rows
 
 
-# ---------------- موتور اسنایپر فوق‌سریع (MTProto Raw Click) ----------------
+# ---------------- موتور اسنایپر فوق‌سریع (دوزبانه: فارسی + انگلیسی) ----------------
 def extract_number_and_otp(event):
-    raw_text = event.raw_text or ""
+    raw_text = (event.raw_text or "").translate(PERSIAN_DIGITS)
     btn_texts = []
     if event.buttons:
         for row in event.buttons:
             for btn in row:
-                t = (getattr(btn, "text", "") or "").strip()
+                t = (getattr(btn, "text", "") or "").translate(PERSIAN_DIGITS).strip()
                 if t:
                     btn_texts.append(t)
 
@@ -223,7 +253,8 @@ def extract_number_and_otp(event):
             otp = bt.strip()
             break
 
-    if not otp and "otp received" in raw_text.lower():
+    raw_lower = raw_text.lower()
+    if not otp and any(k in raw_lower for k in ("otp received", "کد دریافت", "دریافت کد", "کد تایید")):
         for m in re.findall(r"\b\d{4,8}\b", raw_text):
             if not phone or m not in phone:
                 otp = m
@@ -233,13 +264,28 @@ def extract_number_and_otp(event):
 
 
 def extract_price(text: str):
-    m = re.search(r"(\d+(?:\.\d+)?)\s*\$", text)
+    clean = text.translate(PERSIAN_DIGITS)
+    m = re.search(r"(?:\$\s*(\d+(?:\.\d+)?)|(\d+(?:\.\d+)?)\s*\$)", clean)
     if m:
+        val = m.group(1) or m.group(2)
         try:
-            return float(m.group(1))
+            return float(val)
         except ValueError:
             return None
     return None
+
+
+def matches_selected_countries(selected_countries: list, text_lower: str) -> bool:
+    """تطبیق کشور هم با نام انگلیسی (Thailand) و هم با نام فارسی (تایلند)"""
+    if not selected_countries:
+        return True
+    for c in selected_countries:
+        if c.lower() in text_lower:
+            return True
+        fa_name = EN_TO_FA.get(c)
+        if fa_name and fa_name in text_lower:
+            return True
+    return False
 
 
 def cleanup_expired_pending(uid: int):
@@ -252,7 +298,6 @@ def cleanup_expired_pending(uid: int):
 
 
 async def vip_click_loop(uid: int, client, peer, msg_id: int, btn_data: bytes):
-    """ارسال مستقیم و فوق‌سریع درخواست خام کلیک (بدون سربار event.click)"""
     u = get_user(uid)
     total_clicks = u["repeat_count"] if u["vip_repeat"] else 1
     delay = max(0.15, float(u["repeat_delay"]))
@@ -290,26 +335,26 @@ async def handle_pulse_event(uid: int, client, target_peer, event, is_edit: bool
     text = event.raw_text or ""
     text_lower = text.lower()
 
-    # 1) شکار فوق‌سریع اعلان موجودی
-    if not is_edit and ("now available" in text_lower or "country available" in text_lower):
+    # 1) شکار فوق‌سریع اعلان موجودی (پشتیبانی از انگلیسی و فارسی)
+    if not is_edit and any(k in text_lower for k in AVAILABLE_KEYWORDS):
         if u["max_uncoded"] > 0 and cleanup_expired_pending(uid) >= u["max_uncoded"]:
             return
 
-        if u["countries"]:
-            if not any(c.lower() in text_lower for c in u["countries"]):
-                return
+        if not matches_selected_countries(u["countries"], text_lower):
+            return
 
         if u["max_price"] > 0:
             price = extract_price(text)
             if price is not None and price > u["max_price"]:
                 return
 
-        # استخراج مستقیم bytes دکمه Buy Now از reply_markup
+        # پیدا کردن دکمه Buy Now یا خرید اکنون
         markup = getattr(event.message, "reply_markup", None)
         if markup and hasattr(markup, "rows"):
             for row in markup.rows:
                 for btn in row.buttons:
-                    if "buy" in (getattr(btn, "text", "") or "").lower():
+                    btxt = (getattr(btn, "text", "") or "").lower()
+                    if any(k in btxt for k in BUY_BTN_KEYWORDS):
                         btn_data = getattr(btn, "data", None)
                         if btn_data:
                             asyncio.create_task(
@@ -317,8 +362,8 @@ async def handle_pulse_event(uid: int, client, target_peer, event, is_edit: bool
                             )
                             return
 
-    # 2) رزرو شماره و دریافت کد OTP
-    if "number reserved" in text_lower or "otp received" in text_lower or "waiting for otp" in text_lower:
+    # 2) رزرو شماره و دریافت کد OTP (پشتیبانی از انگلیسی و فارسی)
+    if any(k in text_lower for k in RESERVED_OTP_KEYWORDS):
         phone, otp = extract_number_and_otp(event)
         cache = sent_cache.setdefault(uid, set())
 
@@ -363,7 +408,6 @@ async def start_user_client(uid: int):
         if not await client.is_user_authorized():
             return False, "سشن منقضی شده است. اکانت را حذف و دوباره اضافه کنید."
 
-        # کش کردن InputPeer ربات هدف برای حذف تاخیر در لحظه شکار
         target_peer = await client.get_input_entity(TARGET_BOT_USERNAME)
 
         @client.on(events.NewMessage(chats=target_peer, incoming=True))
@@ -399,7 +443,7 @@ async def start_cmd(event):
     await event.reply(
         f"سلام 👋\n"
         f"این ربات روی اکانت تلگرامت، ربات @{TARGET_BOT_USERNAME} رو زیر نظر می‌گیره، "
-        f"به محض اومدن دکمه «خرید اکنون»، روش می‌زنه و شماره و کد رو همین‌جا برات می‌فرسته.",
+        f"به محض اومدن دکمه «Buy Now» یا «خرید اکنون»، روش می‌زنه و شماره و کد رو همین‌جا برات می‌فرسته.",
         buttons=main_reply_keyboard(uid),
     )
 
@@ -457,7 +501,7 @@ async def message_router(event):
             "ℹ️ **راهنمای سریع:**\n"
             "1️⃣ از «➕ افزودن اکانت» اکانتت رو متصل کن.\n"
             "2️⃣ از «📁 اکانت‌های من» وارد تنظیمات شو، کشور، سقف قیمت و حالت VIP رو تنظیم کن.\n"
-            "3️⃣ اکانت رو روشن (🟢) کن تا به محض اومدن اعلان، خودکار خرید بزنه و شماره و کد رو بفرسته."
+            "3️⃣ اکانت رو روشن (🟢) کن تا به محض اومدن اعلان (فارسی یا انگلیسی)، خودکار خرید بزنه و شماره و کد رو بفرسته."
         )
         return
 
@@ -484,9 +528,10 @@ async def message_router(event):
     step = state["step"]
 
     if uid == ADMIN_ID and step == "adm_add30":
-        if not text.isdigit():
+        clean = text.translate(PERSIAN_DIGITS)
+        if not clean.isdigit():
             return await event.reply("❌ فقط آیدی عددی بفرست.")
-        target = int(text)
+        target = int(clean)
         tu = get_user(target)
         tu["expire_at"] = (datetime.now() + timedelta(days=30)).strftime("%Y-%m-%d %H:%M")
         save_data()
@@ -495,9 +540,10 @@ async def message_router(event):
         return
 
     if uid == ADMIN_ID and step == "adm_rem":
-        if not text.isdigit():
+        clean = text.translate(PERSIAN_DIGITS)
+        if not clean.isdigit():
             return await event.reply("❌ فقط آیدی عددی بفرست.")
-        target = int(text)
+        target = int(clean)
         tu = get_user(target)
         tu["expire_at"] = None
         tu["is_on"] = False
@@ -509,7 +555,7 @@ async def message_router(event):
 
     if step == "await_price":
         try:
-            val = float(text.replace("$", "").strip())
+            val = float(text.translate(PERSIAN_DIGITS).replace("$", "").strip())
             if val < 0:
                 raise ValueError
             u["max_price"] = val
@@ -530,16 +576,17 @@ async def message_router(event):
         return
 
     if step == "await_uncoded":
-        if not text.isdigit():
+        clean = text.translate(PERSIAN_DIGITS)
+        if not clean.isdigit():
             return await event.reply("❌ فقط عدد بفرست (0 = نامحدود):")
-        u["max_uncoded"] = int(text)
+        u["max_uncoded"] = int(clean)
         save_data()
         user_states.pop(uid, None)
         await event.reply(account_settings_text(u), buttons=account_settings_buttons(u))
         return
 
     if step == "await_phone":
-        phone = re.sub(r"[^\d+]", "", text)
+        phone = re.sub(r"[^\d+]", "", text.translate(PERSIAN_DIGITS))
         client = TelegramClient(StringSession(), API_ID, API_HASH)
         await client.connect()
         try:
@@ -561,7 +608,7 @@ async def message_router(event):
         return
 
     if step == "await_code":
-        code = re.sub(r"\D", "", text)
+        code = re.sub(r"\D", "", text.translate(PERSIAN_DIGITS))
         client = login_clients.get(uid)
         if not client:
             user_states.pop(uid, None)
@@ -801,7 +848,7 @@ async def inline_handler(event):
 # ---------------- اجرای اصلی ----------------
 async def main():
     await bot.start(bot_token=BOT_TOKEN)
-    print("⚡️ SIM Hunter X Ultra-Fast Started!")
+    print("⚡️ SIM Hunter X Bilingual Ultra-Fast Started!")
 
     for suid, info in db["users"].items():
         if info.get("is_on") and info.get("session") and has_active_sub(int(suid)):
