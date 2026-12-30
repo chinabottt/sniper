@@ -10,22 +10,21 @@ from telethon.errors import (
     PhoneNumberInvalidError,
     PasswordHashInvalidError,
     FloodWaitError,
+    BotResponseTimeoutError,
 )
 
-# ================= تنظیمات اصلی (خوانده‌شده از متغیرهای Railway) =================
+# ================= تنظیمات اصلی (خوانده‌شده از Railway Variables) =================
 API_ID = int(os.environ.get("API_ID", 8477522))
 API_HASH = os.environ.get("API_HASH", "366c19cf69e02cad530261ad81212a85")
 BOT_TOKEN = os.environ.get("BOT_TOKEN", "9076213879:AAFF8xiWW4HlmJkhv_FstcI_HpR1wIUTAFE")
 ADMIN_ID = int(os.environ.get("ADMIN_ID", 8816703339))
-TARGET_BOT = os.environ.get("TARGET_BOT", "PulseSMSReBoT")
 
-# پشتیبانی خودکار از Railway Volume برای جلوگیری از پاک شدن سشن‌ها پس از ری‌استارت
+# پشتیبانی خودکار از Railway Volume برای حفظ سشن‌ها
 DATA_DIR = "/app/data" if os.path.exists("/app/data") else "."
 DATA_FILE = os.path.join(DATA_DIR, "sniper_pro_data.json")
 BOT_SESSION = os.path.join(DATA_DIR, "controller_pro_bot")
 # ==============================================================================
 
-# دیکشنری تبدیل نام فارسی کشورها به نام انگلیسی داخل Pulse SMS
 PERSIAN_COUNTRIES = {
     "تایلند": "Thailand",
     "الجزایر": "Algeria",
@@ -112,16 +111,20 @@ def get_user(uid: int):
     if suid not in db["users"]:
         db["users"][suid] = {
             "session": None,
-            "status": "off",       # off | hunting | waiting_otp
+            "status": "off",        # off | hunting | waiting_otp
             "country": "ALL",
-            "max_price": 0.0,      # 0 = بدون محدودیت
-            "auto_pause": True,    # توقف خودکار پس از خرید
+            "max_price": 0.0,       # 0 = بدون محدودیت
+            "target_count": 1,      # تعداد شماره درخواستی در هر نوبت
+            "caught_in_batch": 0,   # تعداد شکارشده در نوبت فعلی
             "numbers_caught": 0,
             "otps_received": 0,
             "last_number": "—",
         }
         save_data()
-    return db["users"][suid]
+    u = db["users"][suid]
+    u.setdefault("target_count", 1)
+    u.setdefault("caught_in_batch", 0)
+    return u
 
 
 def is_authorized(uid: int) -> bool:
@@ -129,11 +132,12 @@ def is_authorized(uid: int) -> bool:
 
 
 # ---------------- رابط کاربری (پنل شیشه‌ای) ----------------
-def get_status_badge(status: str) -> str:
-    if status == "hunting":
-        return "🟢 **در حال شکار (فعال)**"
-    elif status == "waiting_otp":
-        return "🟡 **مکث خودکار (در انتظار کد OTP)**"
+def get_status_badge(u: dict) -> str:
+    st = u["status"]
+    if st == "hunting":
+        return f"🟢 **در حال شکار ({u['caught_in_batch']} از {u['target_count']})**"
+    elif st == "waiting_otp":
+        return "🟡 **تعداد تکمیل شد (در انتظار کد OTP)**"
     return "🔴 **خاموش**"
 
 
@@ -149,17 +153,16 @@ def main_panel_text(uid: int) -> str:
 
     country_txt = "همه کشورها (ALL)" if u["country"] == "ALL" else f"`{u['country']}`"
     price_txt = "بدون محدودیت" if u["max_price"] <= 0 else f"حداکثر `{u['max_price']}$`"
-    pause_txt = "✅ فعال" if u["auto_pause"] else "❌ غیرفعال"
 
     return (
         "⚡️ **داشبورد کنترل اسنایپر (Pulse Sniper Pro)**\n"
         "━━━━━━━━━━━━━━━━━━\n"
-        f"📡 وضعیت: {get_status_badge(u['status'])}\n"
+        f"📡 وضعیت: {get_status_badge(u)}\n"
         f"🌍 فیلتر کشور: {country_txt}\n"
+        f"🔢 تعداد شماره هدف: `{u['target_count']}` عدد\n"
         f"💰 سقف قیمت: {price_txt}\n"
-        f"⏸ توقف خودکار پس از خرید: {pause_txt}\n"
         "━━━━━━━━━━━━━━━━━━\n"
-        f"📊 **آمار شما:**\n"
+        f"📊 **آمار کل شما:**\n"
         f"├ 📱 شماره‌های شکارشده: `{u['numbers_caught']}`\n"
         f"├ 🔑 کدهای دریافت‌شده: `{u['otps_received']}`\n"
         f"└ 🕒 آخرین شماره: `{u['last_number']}`"
@@ -179,18 +182,17 @@ def main_panel_buttons(uid: int):
             buttons.append([Button.inline("🔴 خاموش کردن اسنایپر", b"stop_hunt")])
         elif u["status"] == "waiting_otp":
             buttons.append([
-                Button.inline("▶️ ادامه شکار (شماره بعدی)", b"resume_hunt"),
+                Button.inline("▶️ شروع شکار جدید", b"start_hunt"),
                 Button.inline("🔴 خاموش", b"stop_hunt"),
             ])
 
         buttons.append([
             Button.inline("🌍 تنظیم کشور", b"menu_country"),
-            Button.inline("💰 سقف قیمت", b"menu_price"),
+            Button.inline("🔢 تعداد شماره", b"menu_count"),
         ])
 
-        pause_icon = "⏸ توقف خودکار: روشن" if u["auto_pause"] else "▶️ توقف خودکار: خاموش"
         buttons.append([
-            Button.inline(pause_icon, b"toggle_autopause"),
+            Button.inline("💰 سقف قیمت", b"menu_price"),
             Button.inline("🔄 بروزرسانی پنل", b"refresh_panel"),
         ])
 
@@ -231,10 +233,11 @@ def admin_panel_buttons():
     ]
 
 
-# ---------------- موتور اسنایپر فوق‌سریع ----------------
+# ---------------- موتور اسنایپر فوق‌سریع و تضمینی ----------------
 def extract_number_and_otp(event):
     raw_text = event.raw_text or ""
     btn_texts = []
+
     if event.buttons:
         for row in event.buttons:
             for btn in row:
@@ -249,8 +252,9 @@ def extract_number_and_otp(event):
 
     otp = None
     for bt in btn_texts:
-        if re.fullmatch(r"\d{4,8}", bt.strip()):
-            otp = bt.strip()
+        clean_bt = bt.strip()
+        if re.fullmatch(r"\d{4,8}", clean_bt):
+            otp = clean_bt
             break
 
     if not otp and "otp received" in raw_text.lower():
@@ -272,6 +276,30 @@ def extract_price(text: str):
     return None
 
 
+async def click_buy_button_reliably(event):
+    """کلیک تضمینی روی دکمه Buy Now با پشتیبانی از تکرار در صورت تاخیر"""
+    if not event.buttons:
+        return False, "دکمه‌ای در پیام پیدا نشد."
+
+    for r_idx, row in enumerate(event.buttons):
+        for c_idx, btn in enumerate(row):
+            btn_text = (getattr(btn, "text", "") or "").lower()
+            if "buy" in btn_text:
+                for attempt in range(2):
+                    try:
+                        await event.click(r_idx, c_idx)
+                        return True, "کلیک انجام شد."
+                    except BotResponseTimeoutError:
+                        # گاهی ربات خرید را انجام می‌دهد ولی جواب callback دیر می‌رسد
+                        return True, "کلیک ارسال شد (پاسخ با تاخیر)."
+                    except Exception as e:
+                        if attempt == 0:
+                            await asyncio.sleep(0.1)
+                        else:
+                            return False, str(e)
+    return False, "دکمه Buy Now یافت نشد."
+
+
 async def handle_pulse_event(uid: int, event, is_edit: bool = False):
     u = get_user(uid)
     if u["status"] == "off":
@@ -280,68 +308,79 @@ async def handle_pulse_event(uid: int, event, is_edit: bool = False):
     text = event.raw_text or ""
     text_lower = text.lower()
 
-    # 1) شکار اعلان موجودی (فقط وقتی در حالت hunting باشد)
+    # 1) شکار لحظه‌ای اعلان موجودی (فقط وقتی در حالت hunting است و به تعداد هدف نرسیده)
     if (
         not is_edit
         and u["status"] == "hunting"
+        and u["caught_in_batch"] < u["target_count"]
         and ("now available" in text_lower or "country available" in text_lower)
     ):
+        # بررسی فیلتر کشور
         target_country = u.get("country", "ALL")
         if target_country != "ALL" and target_country.lower() not in text_lower:
             return
 
+        # بررسی فیلتر سقف قیمت
         max_price = u.get("max_price", 0.0)
         if max_price > 0:
             price = extract_price(text)
             if price is not None and price > max_price:
                 return
 
-        if event.buttons:
-            for r_idx, row in enumerate(event.buttons):
-                for c_idx, btn in enumerate(row):
-                    if "buy" in (getattr(btn, "text", "") or "").lower():
-                        try:
-                            await event.click(r_idx, c_idx)
-                        except Exception as e:
-                            await bot.send_message(uid, f"⚠️ خطا در کلیک روی Buy Now:\n`{e}`")
-                        return
+        # کلیک آنی و تضمینی روی Buy Now
+        ok, info = await click_buy_button_reliably(event)
+        print(f"[SNIPER] User {uid} | Click Buy Now -> {ok} ({info})")
+        if not ok:
+            await bot.send_message(uid, f"⚠️ اعلان پیدا شد ولی خطا در کلیک روی Buy Now:\n`{info}`")
+        return
 
-    # 2) تشخیص رزرو شماره و دریافت کد OTP
-    if "number reserved" in text_lower or "otp received" in text_lower:
+    # 2) تشخیص رزرو شماره و دریافت کد OTP (در هر دو حالت hunting و waiting_otp)
+    if "number reserved" in text_lower or "otp received" in text_lower or "waiting for otp" in text_lower:
         phone, otp = extract_number_and_otp(event)
         cache = sent_cache.setdefault(uid, set())
 
+        # الف) شماره رزرو شد
         if phone and (event.id, "phone", phone) not in cache:
             cache.add((event.id, "phone", phone))
             u["numbers_caught"] += 1
+            u["caught_in_batch"] += 1
             u["last_number"] = phone
             db["stats"]["total_numbers"] += 1
 
-            if u.get("auto_pause", True):
+            reached_target = u["caught_in_batch"] >= u["target_count"]
+            if reached_target:
                 u["status"] = "waiting_otp"
             save_data()
 
-            pause_note = (
-                "⏸ **شکار خودکار متوقف شد** تا کد این شماره را دریافت کنید."
-                if u.get("auto_pause", True)
-                else "🟢 شکار همچنان برای شماره‌های بعدی فعال است."
-            )
+            progress_txt = f"({u['caught_in_batch']} از {u['target_count']})"
+
+            if reached_target:
+                status_note = (
+                    f"🎯 **تعداد درخواستی شما ({u['target_count']} شماره) تکمیل شد!**\n"
+                    f"⏸ شکار شماره جدید متوقف شد، اما ربات متصل می‌ماند تا کدهای OTP را برایتان بفرستد."
+                )
+                btns = [
+                    [
+                        Button.inline("▶️ شروع شکار جدید", b"start_hunt"),
+                        Button.inline("🔴 خاموش کردن", b"stop_hunt"),
+                    ]
+                ]
+            else:
+                remaining = u["target_count"] - u["caught_in_batch"]
+                status_note = f"🟢 در حال شکار `{remaining}` شماره باقی‌مانده..."
+                btns = [[Button.inline("🔴 توقف شکار", b"stop_hunt")]]
 
             await bot.send_message(
                 uid,
-                f"✅ **شماره با موفقیت شکار شد!**\n"
+                f"✅ **شماره شکار شد! {progress_txt}**\n"
                 f"━━━━━━━━━━━━━━━━━━\n"
                 f"📱 شماره: `{phone}`\n"
-                f"⏳ در حال انتظار برای دریافت کد تایید (OTP)...\n\n"
-                f"{pause_note}",
-                buttons=[
-                    [
-                        Button.inline("🔄 صرف‌نظر و شکار بعدی", b"resume_hunt"),
-                        Button.inline("🔴 خاموش کردن", b"stop_hunt"),
-                    ]
-                ],
+                f"⏳ در انتظار دریافت کد تایید (OTP)...\n\n"
+                f"{status_note}",
+                buttons=btns,
             )
 
+        # ب) کد OTP رسید
         if otp and (event.id, "otp", otp) not in cache:
             cache.add((event.id, "otp", otp))
             u["otps_received"] += 1
@@ -349,30 +388,27 @@ async def handle_pulse_event(uid: int, event, is_edit: bool = False):
             save_data()
 
             phone_line = f"📱 شماره: `{phone}`\n" if phone else ""
+            btns = None
+            ask_line = ""
 
-            if u.get("auto_pause", True):
-                await bot.send_message(
-                    uid,
-                    f"🔑 **کد تایید (OTP) دریافت شد!**\n"
-                    f"━━━━━━━━━━━━━━━━━━\n"
-                    f"{phone_line}"
-                    f"💬 کد تایید: `{otp}`\n"
-                    f"━━━━━━━━━━━━━━━━━━\n"
-                    f"❓ **آیا برم سراغ شماره بعدی؟**",
-                    buttons=[
-                        [
-                            Button.inline("✅ بله، برو شماره بعدی", b"resume_hunt"),
-                            Button.inline("❌ خیر، خاموش کن", b"stop_hunt"),
-                        ]
-                    ],
-                )
-            else:
-                await bot.send_message(
-                    uid,
-                    f"🔑 **کد تایید (OTP) دریافت شد!**\n"
-                    f"{phone_line}"
-                    f"💬 کد تایید: `{otp}`",
-                )
+            if u["status"] == "waiting_otp":
+                ask_line = "\n━━━━━━━━━━━━━━━━━━\n❓ **آیا شکار نوبت جدید را شروع کنم؟**"
+                btns = [
+                    [
+                        Button.inline("✅ بله، شروع شکار جدید", b"start_hunt"),
+                        Button.inline("❌ خیر، خاموش کن", b"stop_hunt"),
+                    ]
+                ]
+
+            await bot.send_message(
+                uid,
+                f"🔑 **کد تایید (OTP) دریافت شد!**\n"
+                f"━━━━━━━━━━━━━━━━━━\n"
+                f"{phone_line}"
+                f"💬 کد تایید: `{otp}`"
+                f"{ask_line}",
+                buttons=btns,
+            )
 
 
 async def ensure_client_connected(uid: int):
@@ -390,13 +426,12 @@ async def ensure_client_connected(uid: int):
         if not await client.is_user_authorized():
             return False, "سشن منقضی شده است. لطفاً دوباره وارد شوید."
 
-        target_entity = await client.get_entity(TARGET_BOT)
-
-        @client.on(events.NewMessage(chats=target_entity))
+        # رصد تمام پیام‌های خصوصی ورودی (تضمینی بدون وابستگی به یوزرنیم)
+        @client.on(events.NewMessage(incoming=True, func=lambda e: e.is_private))
         async def on_new_msg(event):
             await handle_pulse_event(uid, event, is_edit=False)
 
-        @client.on(events.MessageEdited(chats=target_entity))
+        @client.on(events.MessageEdited(incoming=True, func=lambda e: e.is_private))
         async def on_edit_msg(event):
             await handle_pulse_event(uid, event, is_edit=True)
 
@@ -447,26 +482,13 @@ async def callback_handler(event):
             await event.answer("✅ پنل بروز است.")
 
     elif data == b"start_hunt":
-        await event.answer("⏳ در حال راه‌اندازی اسنایپر...")
+        await event.answer("⏳ در حال فعال‌سازی اسنایپر...")
         ok, msg = await ensure_client_connected(uid)
         if ok:
             u["status"] = "hunting"
+            u["caught_in_batch"] = 0  # ریست شمارنده برای نوبت جدید
             save_data()
             await event.edit(main_panel_text(uid), buttons=main_panel_buttons(uid))
-        else:
-            await event.answer(f"❌ {msg}", alert=True)
-
-    elif data == b"resume_hunt":
-        ok, msg = await ensure_client_connected(uid)
-        if ok:
-            u["status"] = "hunting"
-            save_data()
-            await event.answer("🟢 شکار شماره بعدی آغاز شد!", alert=False)
-            await event.edit(
-                "🟢 **اسنایپر دوباره فعال شد!**\n"
-                "در حال رصد لحظه‌ای برای شکار شماره بعدی...",
-                buttons=[[Button.inline("⚙️ بازگشت به پنل اصلی", b"back_main")]],
-            )
         else:
             await event.answer(f"❌ {msg}", alert=True)
 
@@ -477,12 +499,44 @@ async def callback_handler(event):
         await event.answer("🔴 اسنایپر خاموش شد.", alert=False)
         await event.edit(main_panel_text(uid), buttons=main_panel_buttons(uid))
 
-    elif data == b"toggle_autopause":
-        u["auto_pause"] = not u.get("auto_pause", True)
+    # ---- منوی انتخاب تعداد شماره ----
+    elif data == b"menu_count":
+        await event.edit(
+            "🔢 **تعیین تعداد شماره برای شکار خودکار**\n"
+            "━━━━━━━━━━━━━━━━━━\n"
+            "در هر نوبت، ربات چند شماره شکار کند و بعد متوقف شود؟",
+            buttons=[
+                [
+                    Button.inline("1️⃣ عدد", b"set_cnt_1"),
+                    Button.inline("2️⃣ عدد", b"set_cnt_2"),
+                    Button.inline("3️⃣ عدد", b"set_cnt_3"),
+                ],
+                [
+                    Button.inline("5️⃣ عدد", b"set_cnt_5"),
+                    Button.inline("🔟 عدد", b"set_cnt_10"),
+                    Button.inline("20 عدد", b"set_cnt_20"),
+                ],
+                [Button.inline("✍️ وارد کردن تعداد دلخواه", b"custom_count")],
+                [Button.inline("🔙 بازگشت", b"back_main")],
+            ],
+        )
+
+    elif data.startswith(b"set_cnt_"):
+        cnt = int(data.decode().replace("set_cnt_", ""))
+        u["target_count"] = cnt
         save_data()
-        await event.answer("✅ تنظیمات توقف خودکار تغییر کرد.")
+        await event.answer(f"✅ تعداد هدف روی {cnt} شماره تنظیم شد.")
         await event.edit(main_panel_text(uid), buttons=main_panel_buttons(uid))
 
+    elif data == b"custom_count":
+        user_states[uid] = {"step": "await_count"}
+        await event.edit(
+            "✍️ **تعداد شماره مورد نظر را به عدد بفرستید:**\n"
+            "مثال: `7` یا `15`",
+            buttons=[[Button.inline("🔙 بازگشت", b"menu_count")]],
+        )
+
+    # ---- منوی انتخاب کشور ----
     elif data == b"menu_country":
         await event.edit(
             "🌍 **تنظیم فیلتر کشور**\n"
@@ -491,11 +545,11 @@ async def callback_handler(event):
             buttons=[
                 [Button.inline("🌐 همه کشورها (ALL)", b"set_c_ALL")],
                 [
+                    Button.inline("🇹🇭 Thailand", b"set_c_Thailand"),
                     Button.inline("🇩🇿 Algeria", b"set_c_Algeria"),
-                    Button.inline("🇦🇷 Argentina", b"set_c_Argentina"),
                 ],
                 [
-                    Button.inline("🇹🇭 Thailand", b"set_c_Thailand"),
+                    Button.inline("🇦🇷 Argentina", b"set_c_Argentina"),
                     Button.inline("🇮🇩 Indonesia", b"set_c_Indonesia"),
                 ],
                 [Button.inline("✍️ وارد کردن نام کشور دلخواه", b"custom_country")],
@@ -514,22 +568,22 @@ async def callback_handler(event):
         user_states[uid] = {"step": "await_country"}
         await event.edit(
             "✍️ **نام فارسی یا انگلیسی کشور مورد نظر را تایپ و ارسال کنید:**\n"
-            "مثال: `تایلند` یا `Thailand` یا `Colombia`\n\n"
-            "(برای لغو `/start` بزنید)",
+            "مثال: `تایلند` یا `Thailand`",
             buttons=[[Button.inline("🔙 بازگشت", b"menu_country")]],
         )
 
+    # ---- منوی سقف قیمت ----
     elif data == b"menu_price":
         user_states[uid] = {"step": "await_price"}
         await event.edit(
             "💰 **تنظیم سقف قیمت خرید (به دلار)**\n"
             "━━━━━━━━━━━━━━━━━━\n"
-            "حداکثر قیمتی که مایلید ربات خرید انجام دهد را بفرستید:\n"
-            "مثال: `0.25` (فقط شماره‌های 0.25 دلار و کمتر را می‌خرد)\n\n"
-            "💡 برای برداشتن محدودیت قیمت، عدد `0` را بفرستید.",
+            "حداکثر قیمت مجاز را بفرستید (مثال: `0.25`)\n"
+            "برای بدون محدودیت عدد `0` را بفرستید:",
             buttons=[[Button.inline("🔙 بازگشت", b"back_main")]],
         )
 
+    # ---- ورود و خروج اکانت ----
     elif data == b"login":
         user_states[uid] = {"step": "await_phone"}
         await event.edit(
@@ -581,7 +635,7 @@ async def callback_handler(event):
     elif data == b"admin_broadcast" and uid == ADMIN_ID:
         user_states[uid] = {"step": "admin_broadcast_msg"}
         await event.edit(
-            "📢 **متن پیام همگانی را ارسال کنید** (برای همه کاربران مجاز ارسال می‌شود):",
+            "📢 **متن پیام همگانی را ارسال کنید:**",
             buttons=[[Button.inline("🔙 بازگشت", b"admin_panel")]],
         )
 
@@ -657,15 +711,25 @@ async def text_handler(event):
         await event.reply(f"✅ پیام به `{sent_ok}` کاربر ارسال شد.", buttons=admin_panel_buttons())
         return
 
+    if step == "await_count":
+        if not text.isdigit() or int(text) < 1:
+            return await event.reply("❌ لطفاً یک عدد صحیح بزرگ‌تر از صفر وارد کنید (مثلاً `5`):")
+        u["target_count"] = int(text)
+        save_data()
+        user_states.pop(uid, None)
+        await event.reply(
+            f"✅ تعداد هدف روی `{u['target_count']}` شماره تنظیم شد.\n\n" + main_panel_text(uid),
+            buttons=main_panel_buttons(uid),
+        )
+        return
+
     if step == "await_country":
         eng_country = normalize_country(text)
         u["country"] = eng_country
         save_data()
         user_states.pop(uid, None)
         await event.reply(
-            f"✅ فیلتر کشور روی `{eng_country}` تنظیم شد.\n"
-            f"از این به بعد فقط اعلان‌های مربوط به **{eng_country}** شکار می‌شوند.\n\n"
-            + main_panel_text(uid),
+            f"✅ فیلتر کشور روی `{eng_country}` تنظیم شد.\n\n" + main_panel_text(uid),
             buttons=main_panel_buttons(uid),
         )
         return
