@@ -75,19 +75,6 @@ FA_TO_EN = {fa.split(" ", 1)[1]: en for fa, en in COUNTRIES_LIST}
 EN_TO_FA = {en: fa.split(" ", 1)[1] for fa, en in COUNTRIES_LIST}
 EN_TO_FLAG_LABEL = {en: f"{fa.split(' ', 1)[1]} {fa.split(' ', 1)[0]}" for fa, en in COUNTRIES_LIST}
 
-AVAILABLE_KEYWORDS = (
-    "now available",
-    "country available",
-    "available for purchase",
-    "موجود شد",
-    "هم‌اکنون موجود",
-    "هم اکنون موجود",
-    "آماده خرید",
-    "قابل خرید",
-    "کشور موجود",
-    "خرید اکنون",
-)
-
 BUY_BTN_KEYWORDS = ("buy", "خرید")
 
 RESERVED_OTP_KEYWORDS = (
@@ -112,7 +99,7 @@ login_clients = {}     # {uid: TelegramClient}
 sent_cache = {}        # {uid: set()}
 pending_otps = {}      # {uid: {msg_id: timestamp}}
 reserve_clicks = {}    # {uid: [(event_t0, country_label, click_ms), ...]}
-number_sessions = {}   # {(uid, pulse_msg_id): dict} برای ذخیره پیام پین‌شده و تایمر
+number_sessions = {}   # {(uid, pulse_msg_id): dict}
 
 
 # ---------------- مدیریت دیتابیس ----------------
@@ -289,7 +276,6 @@ def build_otp_pinned_buttons(country_label: str, phone: str, otp: str, acc_name:
 
 
 def extract_details_from_pulse(event):
-    """استخراج شماره، کد OTP، نام اکانت (در صورت وجود) و لینک گروه گزارش‌ها"""
     raw_text = (event.raw_text or "").translate(PERSIAN_DIGITS)
     btn_texts = []
     otp_group_url = None
@@ -321,7 +307,6 @@ def extract_details_from_pulse(event):
                 otp = m
                 break
 
-    # استخراج نام اکانت اگر در دکمه‌ها یا متن باشد (مثل Laura Taylor)
     acc_name = None
     ignore_words = ("otp", "group", "buy", "number", "reserved", "waiting", "received", "گروه", "گزارش", "شماره", "کد")
     for bt in btn_texts:
@@ -375,7 +360,6 @@ def cleanup_expired_pending(uid: int):
 
 
 async def countdown_updater(uid: int, pulse_msg_id: int, duration_sec: int = 600):
-    """آپدیت تایمر شمارش معکوس روی پیام پین‌شده هر ۱۵ ثانیه (برای جلوگیری از FloodWait)"""
     key = (uid, pulse_msg_id)
     start_ts = time.perf_counter()
 
@@ -407,19 +391,14 @@ async def countdown_updater(uid: int, pulse_msg_id: int, duration_sec: int = 600
             break
 
 
-# ---------------- موتور اسنایپر فوق‌سریع ----------------
-async def vip_click_loop(uid: int, client, peer, msg_id: int, btn_data: bytes, country_label: str, event_t0: float):
+# ---------------- موتور اسنایپر فوق‌سریع (نسخه اصلاح‌شده و تضمینی) ----------------
+async def vip_click_loop(uid: int, client, event, r_idx: int, c_idx: int, btn_data: bytes, country_label: str, event_t0: float):
     u = get_user(uid)
     total_clicks = u["repeat_count"] if u["vip_repeat"] else 1
     delay = max(0.15, float(u["repeat_delay"]))
 
-    req = GetBotCallbackAnswerRequest(
-        peer=peer,
-        msg_id=msg_id,
-        data=btn_data,
-    )
-
     card_sent = False
+    peer = await event.get_input_chat()
 
     for i in range(total_clicks):
         if not u["is_on"]:
@@ -431,12 +410,18 @@ async def vip_click_loop(uid: int, client, peer, msg_id: int, btn_data: bytes, c
         req_t0 = time.perf_counter()
 
         try:
-            await client(req)
+            if btn_data:
+                await client(GetBotCallbackAnswerRequest(peer=peer, msg_id=event.id, data=btn_data))
+            else:
+                await event.click(r_idx, c_idx)
             reply_ms = int((time.perf_counter() - req_t0) * 1000)
             u["avg_speed_ms"] = click_ms
+            print(f"[CLICK OK] User {uid} | Click #{i+1} | {reply_ms}ms")
         except BotResponseTimeoutError:
             reply_ms = int((time.perf_counter() - req_t0) * 1000)
-        except Exception:
+            print(f"[CLICK TIMEOUT] User {uid} | Click #{i+1} | {reply_ms}ms")
+        except Exception as e:
+            print(f"[CLICK ERROR] User {uid} | {type(e).__name__}: {e}")
             break
 
         if not card_sent:
@@ -452,14 +437,14 @@ async def vip_click_loop(uid: int, client, peer, msg_id: int, btn_data: bytes, c
                         country_label, click_ms, reply_ms, "⏳ منتظر شماره..."
                     ),
                 )
-            except Exception:
-                pass
+            except Exception as e:
+                print(f"[CARD SEND ERROR] {e}")
 
         if i < total_clicks - 1:
             await asyncio.sleep(delay)
 
 
-async def handle_pulse_event(uid: int, client, target_peer, event, is_edit: bool = False):
+async def handle_pulse_event(uid: int, client, event, is_edit: bool = False):
     event_t0 = time.perf_counter()
     u = get_user(uid)
     if not u["is_on"] or not has_active_sub(uid):
@@ -468,34 +453,42 @@ async def handle_pulse_event(uid: int, client, target_peer, event, is_edit: bool
     text = event.raw_text or ""
     text_lower = text.lower()
 
-    # 1) شکار فوق‌سریع اعلان موجودی
-    if not is_edit and any(k in text_lower for k in AVAILABLE_KEYWORDS):
-        if u["max_uncoded"] > 0 and cleanup_expired_pending(uid) >= u["max_uncoded"]:
-            return
+    # 1) جستجوی مستقیم دکمه Buy Now / خرید اکنون (بدون وابستگی به متن یا یوزرنیم)
+    if not is_edit and event.buttons:
+        found_btn = None
+        for r_idx, row in enumerate(event.buttons):
+            for c_idx, btn in enumerate(row):
+                btxt = (getattr(btn, "text", "") or "").lower()
+                if any(k in btxt for k in BUY_BTN_KEYWORDS):
+                    btn_data = getattr(btn, "data", None)
+                    found_btn = (r_idx, c_idx, btn_data)
+                    break
+            if found_btn:
+                break
 
-        if not matches_selected_countries(u["countries"], text_lower):
-            return
+        if found_btn:
+            print(f"[ALERT SEEN] User {uid} | Text: {text[:40]!r}")
 
-        if u["max_price"] > 0:
-            price = extract_price(text)
-            if price is not None and price > u["max_price"]:
+            if u["max_uncoded"] > 0 and cleanup_expired_pending(uid) >= u["max_uncoded"]:
+                print(f"[SKIP] Max uncoded limit reached for {uid}")
                 return
 
-        markup = getattr(event.message, "reply_markup", None)
-        if markup and hasattr(markup, "rows"):
-            for row in markup.rows:
-                for btn in row.buttons:
-                    btxt = (getattr(btn, "text", "") or "").lower()
-                    if any(k in btxt for k in BUY_BTN_KEYWORDS):
-                        btn_data = getattr(btn, "data", None)
-                        if btn_data:
-                            country_label = detect_country_label(text)
-                            asyncio.create_task(
-                                vip_click_loop(
-                                    uid, client, target_peer, event.id, btn_data, country_label, event_t0
-                                )
-                            )
-                            return
+            if not matches_selected_countries(u["countries"], text_lower):
+                print(f"[SKIP] Country mismatch for {uid} | Wanted: {u['countries']}")
+                return
+
+            if u["max_price"] > 0:
+                price = extract_price(text)
+                if price is not None and price > u["max_price"]:
+                    print(f"[SKIP] Price {price} > max {u['max_price']} for {uid}")
+                    return
+
+            r_idx, c_idx, btn_data = found_btn
+            country_label = detect_country_label(text)
+            asyncio.create_task(
+                vip_click_loop(uid, client, event, r_idx, c_idx, btn_data, country_label, event_t0)
+            )
+            return
 
     # 2) دریافت شماره و کد OTP + پین کردن خودکار
     if any(k in text_lower for k in RESERVED_OTP_KEYWORDS):
@@ -503,7 +496,6 @@ async def handle_pulse_event(uid: int, client, target_peer, event, is_edit: bool
         cache = sent_cache.setdefault(uid, set())
         sess_key = (uid, event.id)
 
-        # الف) شماره جدید دریافت شد -> ارسال کارت + پین کردن خودکار
         if phone and (event.id, "phone", phone) not in cache:
             cache.add((event.id, "phone", phone))
             u["stats_total_res"] += 1
@@ -511,7 +503,6 @@ async def handle_pulse_event(uid: int, client, target_peer, event, is_edit: bool
             pending_otps.setdefault(uid, {})[event.id] = time.time()
             save_data()
 
-            # پیدا کردن زمان دیدن پیام و سرعت کلیک
             clicks = reserve_clicks.get(uid)
             if clicks:
                 seen_t0, c_lbl, c_ms = clicks.pop(0)
@@ -532,7 +523,6 @@ async def handle_pulse_event(uid: int, client, target_peer, event, is_edit: bool
                 ),
             )
 
-            # پین کردن خودکار پیام شماره در چت
             try:
                 await pinned_msg.pin(notify=False)
             except Exception:
@@ -551,7 +541,6 @@ async def handle_pulse_event(uid: int, client, target_peer, event, is_edit: bool
 
             asyncio.create_task(countdown_updater(uid, event.id, duration_sec=600))
 
-        # ب) کد OTP رسید -> آپدیت پیام پین‌شده + ارسال پیام ریپلای
         if otp and (event.id, "otp", otp) not in cache:
             cache.add((event.id, "otp", otp))
             u["stats_total_otp"] += 1
@@ -565,7 +554,6 @@ async def handle_pulse_event(uid: int, client, target_peer, event, is_edit: bool
                 sess["got_otp"] = True
                 elapsed_after_res = time.perf_counter() - sess["reserved_t0"]
 
-                # 1. ویرایش همان پیام پین‌شده (مشابه عکس دوم)
                 try:
                     await sess["pinned_msg"].edit(
                         f"🔑 کد ورود دریافت شد\n`{otp}`{name_line}",
@@ -581,7 +569,6 @@ async def handle_pulse_event(uid: int, client, target_peer, event, is_edit: bool
                 except Exception:
                     pass
 
-                # 2. ارسال پیام ریپلای روی پیام پین‌شده (مشابه عکس سوم)
                 reply_btns = [[Button.inline(f"🔑 {otp}", b"noop")]]
                 if acc_name:
                     reply_btns.append([Button.inline(f"👤 {acc_name}", b"noop")])
@@ -613,17 +600,19 @@ async def start_user_client(uid: int):
         if not await client.is_user_authorized():
             return False, "سشن منقضی شده است. اکانت را حذف و دوباره اضافه کنید."
 
-        target_peer = await client.get_input_entity(TARGET_BOT_USERNAME)
+        # پر کردن کش تلگرام (حیاتی برای دریافت آنی پیام‌ها در StringSession)
+        await client.get_dialogs(limit=30)
 
-        @client.on(events.NewMessage(chats=target_peer, incoming=True))
+        @client.on(events.NewMessage(incoming=True, func=lambda e: e.is_private))
         async def on_new(event):
-            await handle_pulse_event(uid, client, target_peer, event, is_edit=False)
+            await handle_pulse_event(uid, client, event, is_edit=False)
 
-        @client.on(events.MessageEdited(chats=target_peer, incoming=True))
+        @client.on(events.MessageEdited(incoming=True, func=lambda e: e.is_private))
         async def on_edit(event):
-            await handle_pulse_event(uid, client, target_peer, event, is_edit=True)
+            await handle_pulse_event(uid, client, event, is_edit=True)
 
         active_clients[uid] = client
+        print(f"[CLIENT READY] User {uid} connected and listening!")
         return True, "متصل شد."
     except Exception as e:
         await client.disconnect()
@@ -1053,7 +1042,7 @@ async def inline_handler(event):
 # ---------------- اجرای اصلی ----------------
 async def main():
     await bot.start(bot_token=BOT_TOKEN)
-    print("⚡️ SIM Hunter X Pro (Auto-Pin + Countdown) Started!")
+    print("⚡️ SIM Hunter X Pro (Fixed Click + Auto-Pin) Started!")
 
     for suid, info in db["users"].items():
         if info.get("is_on") and info.get("session") and has_active_sub(int(suid)):
